@@ -52,7 +52,7 @@ No.
 
 ### 2.13 What temporary identifiers do the features in this specification create or expose to the web?
 
-None.
+Each report body carries a `timelineId`, a random UUID that the browser generates so that the reporting endpoint can group the reports that come from one document. The browser keeps it in memory only, does not expose it to script, and never reuses it across documents, origins, or sites.
 
 ### 2.14 How does this specification distinguish between behavior in first-party and third-party contexts?
 

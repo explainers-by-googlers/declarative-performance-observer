@@ -27,13 +27,14 @@ feedback on the proposed solution. It has not been approved to ship in Chrome.
 - [Potential Solution](#potential-solution)
   - [Syntax](#syntax)
   - [Activation Timing](#activation-timing)
-  - [Report Timing (Session Termination)](#report-timing-session-termination)
+  - [Report Timing](#report-timing)
   - [Report Format](#report-format)
   - [Example Report Payload](#example-report-payload)
   - [Deactivation](#deactivation)
   - [How this solution would solve the use cases](#how-this-solution-would-solve-the-use-cases)
 - [Detailed design discussion](#detailed-design-discussion)
   - [Deferred Reporting for Early Failures (capture-early-failures)](#deferred-reporting-for-early-failures-capture-early-failures)
+  - [Multiple Reports per Document and `timelineId`](#multiple-reports-per-document-and-timelineid)
   - [Explicit `PerformanceSessionEndTiming` vs spec minimalism](#explicit-performancesessionendtiming-vs-spec-minimalism)
 - [Considered alternatives](#considered-alternatives)
   - [Network Error Logging (NEL)](#network-error-logging-nel)
@@ -47,6 +48,7 @@ feedback on the proposed solution. It has not been approved to ship in Chrome.
   - [Telemetry Pollution by Third-Party Scripts](#telemetry-pollution-by-third-party-scripts)
   - [Timer Resolution and Side-Channels](#timer-resolution-and-side-channels)
   - [Reporting Endpoint Security](#reporting-endpoint-security)
+  - [Correlating Reports with `timelineId`](#correlating-reports-with-timelineid)
   - [Data Minimization and Opt-in](#data-minimization-and-opt-in)
   - [Cross-Site Correlation and Storage Partitioning](#cross-site-correlation-and-storage-partitioning)
   - [Incognito / Private Browsing Mode](#incognito--private-browsing-mode)
@@ -64,13 +66,13 @@ This proposal aims to fill a gap in web observability regarding the full lifecyc
 
 ![](https://github.com/user-attachments/assets/8ffaa012-8af0-473f-91a2-7a8d13e0a62c)
 
-Currently, the web platform does not allow websites to reliably record user journeys from navigation start to page close. This document proposes the **Declarative Performance Observer**, a browser-based telemetry system activated via a declarative HTTP Response Header. It instructs the browser to capture performance metrics and application events out-of-band and report them reliably at session termination via the [Reporting API](https://w3c.github.io/reporting).
+Currently, the web platform does not allow websites to reliably record user journeys from navigation start to page close. This document proposes the **Declarative Performance Observer**, a browser-based telemetry system activated via a declarative HTTP Response Header. It instructs the browser to capture performance metrics and application events out-of-band and report them reliably via the [Reporting API](https://w3c.github.io/reporting), both when the page becomes hidden and when the session ends.
 
 ## Goals
 
 - Capture end-to-end user journey events from the navigation start to the page close without relying on JavaScript execution.
 - Capture custom application-defined events during the page lifecycle.
-- Automatically and reliably dispatch a consolidated report of these events when the session ends, surviving renderer crashes and early network failures.
+- Automatically and reliably dispatch reports of these events when the page becomes hidden and when the session ends, surviving renderer crashes and early network failures.
 
 
 ![](https://github.com/user-attachments/assets/a24c7b4e-9828-453c-9dbd-34063720f7b5)
@@ -115,18 +117,24 @@ Reporting-Endpoints: telemetry="https://log.com/v1"
 
 Developers can let browsers report performance timeline events by sending Performance-Observer via HTTP response headers for navigations. Once the browser receives the header, it internally collects PerformanceNavigationTiming events and user other performance entries specified via entry-types until the session ends.
 
-### Report Timing (Session Termination)
+### Report Timing
 
-The browser automatically finalizes and dispatches the compiled report payload upon detecting critical lifecycle terminal events:
+The browser sends reports at two kinds of moments.
+
+**When the page becomes hidden.** When the user switches tabs or sends the browser to the background, the browser sends the entries recorded so far. This does not end the session. The browser keeps observing, and entries recorded later go into a later report. If no entries were recorded since the previous report, the browser sends nothing.
+
+**When the session ends.** The browser sends the remaining entries and stops observing when it detects one of these terminal events:
 
 - Tab Closure / Navigation Away: User leaves the page or navigates to a new page.
 - BFCache Entry:  Page enters the back/forward cache. If restored, a new session automatically begins.
 - Early Errors: E.g., network errors.
 - Renderer Crash: E.g., OS OOM kills.
 
+As a result, one document can produce more than one report. [Report Format](#report-format) describes how the endpoint can tell which reports belong together.
+
 ### Report Format
 
-The payload is a JSON array of reports, delivered via the Reporting API (**application/reports+json**). Each report contains an `entries` array with objects, extending [PerformanceEntry](https://w3c.github.io/performance-timeline/#performanceentry).
+The payload is a JSON array of reports, delivered via the Reporting API (**application/reports+json**). Each report body contains a `timelineId` and an `entries` array with objects, extending [PerformanceEntry](https://w3c.github.io/performance-timeline/#performanceentry).
 
 Here is the high-level reporting format.
 
@@ -141,6 +149,7 @@ Content-Type: application/reports+json
   "url": "https://example.com/foo",
   "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36'"
   "body": {
+    "timelineId": "550e8400-e29b-41d4-a716-446655440000",
     "entries": [
       PerformanceNavigationTiming,
       PerformanceMark,
@@ -153,13 +162,17 @@ Content-Type: application/reports+json
 }]
 ```
 
+A document can produce more than one report (see [Report Timing](#report-timing)). Each report body carries a `timelineId`, a random UUID generated by the browser. Reports with the same `timelineId` share the same time origin, so the endpoint can merge their `entries` and order them by `startTime`. Each report contains only the entries recorded since the previous report.
+
 To explicitly flag a session boundary, we’ll define the new struct, **PerformanceSessionEndTiming** (inheriting from `PerformanceEntry`). This entry doesn’t reveal any closure type details, except for `start_time`.
 
 Each time based fields are subject to https://w3c.github.io/hr-time/#clock-resolution.
 
 ### Example Report Payload
 
-Here is an example of the entire response payload sent to the reporting endpoint. The sample payload contains two reports bundled together in a single HTTP request.
+Here are example payloads sent to the reporting endpoint. Each payload is a JSON array, and the Reporting API can deliver several reports in one array.
+
+The first payload is a deferred report for a navigation that failed early.
 
 ```
 [
@@ -169,6 +182,7 @@ Here is an example of the entire response payload sent to the reporting endpoint
     "url": "https://www.example.com/first",
     "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
     "body": {
+      "timelineId": "0b2f6a5e-8a43-4d0c-9b1e-2f7c1d3a9e55",
       "entries": [
         {
           "name": "https://www.example.com/first",
@@ -188,13 +202,21 @@ Here is an example of the entire response payload sent to the reporting endpoint
         }
       ]
     }
-  },
+  }
+]
+```
+
+The next two payloads come from one document, so they share a `timelineId`. The browser sends the first one when the page becomes hidden.
+
+```
+[
   {
     "type": "performance-observer",
     "age": 100,
     "url": "https://www.example.com/second",
     "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
     "body": {
+      "timelineId": "550e8400-e29b-41d4-a716-446655440000",
       "entries": [
         {
           "name": "https://www.example.com/second",
@@ -219,6 +241,36 @@ Here is an example of the entire response payload sent to the reporting endpoint
           "name": "hidden",
           "entryType": "visibility-state",
           "startTime": 13870,
+          "duration": 0
+        }
+      ]
+    }
+  }
+]
+```
+
+The user then returns to the page and later navigates away. The browser sends the second one when the session ends. It contains only the entries recorded after the first one.
+
+```
+[
+  {
+    "type": "performance-observer",
+    "age": 10,
+    "url": "https://www.example.com/second",
+    "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+    "body": {
+      "timelineId": "550e8400-e29b-41d4-a716-446655440000",
+      "entries": [
+        {
+          "name": "visible",
+          "entryType": "visibility-state",
+          "startTime": 60000,
+          "duration": 0
+        },
+        {
+          "name": "next-link-clicked",
+          "entryType": "mark",
+          "startTime": 239800,
           "duration": 0
         },
         {
@@ -251,7 +303,7 @@ performance.mark("user-timing-event", {detail: {additional_info: 12345}});
 
 ### Deactivation
 
-The browser sends a report at the page close timing, it doesn't outlive the document. The browser deactivate once logs are reported. Logs are not stored, persisted, and reported if there is no header.
+Observation doesn't outlive the document. The browser deactivates when the session ends and the last report is sent. Logs are not stored, persisted, and reported if there is no header.
 
 One exception is `capture-early-failures` directive, since this information is stored as the origin-level flag. If this flag is set, any early navigation failures (e.g. network error) under the origin are persisted. Sending capture-early-failures=false will disable the flag.
 
@@ -283,6 +335,16 @@ To minimize this case but also respect the Reporting API V1 principle, we propos
 ![High-level workflow how entries are managed](https://github.com/user-attachments/assets/45f85919-a8a5-43e7-87eb-4082db74f48f)
 
 By doing that, we can report network errors while respecting the Reporting API's current principle. As a tradeoff, if the user never returns to the site, the failure report is lost, but this might still capture the vast majority of failures. Also, to keep the memory and disk usage limited, the browser should have some quota. **Note that we have the `capture-early-failures directive` for the opt-in signal. By default, we don't persist events.**
+
+### Multiple Reports per Document and `timelineId`
+
+Waiting for the session to end and sending one consolidated report is the simplest model. In the origin trial, reporting rates under that model were lower than expected. A likely cause is that the report waited for the document to unload. On mobile, the operating system can terminate a backgrounded browser without unloading the document, and the buffered entries are lost with it ([#7](https://github.com/explainers-by-googlers/declarative-performance-observer/issues/7)).
+
+To reduce this loss, the browser sends the buffered entries when the page becomes hidden, as JavaScript-based collectors commonly do on `visibilitychange`. We considered ending the session at that point, which would keep one report per document. However, the user can return to the page, and everything after the return, including a later renderer crash, would go unreported. The browser therefore keeps observing and sends later entries in later reports.
+
+Because one document can produce several reports, the endpoint needs to tell which reports belong together. The report `url` is not enough, because the same URL can be open in several tabs. Each report body therefore carries a `timelineId` (see [Report Format](#report-format)).
+
+Reports do not carry a sequence number. Entries in reports with the same `timelineId` share a time origin, so `startTime` already orders them. As a trade-off, the endpoint cannot detect that an intermediate report was lost.
 
 ### Explicit `PerformanceSessionEndTiming` vs spec minimalism
 
@@ -362,6 +424,16 @@ This API inherits the W3C Reporting API's principles for preventing network leak
 - **In-Memory Reports Discarded on Network Change:** As defined in the [Reporting API specification (Section 3.6)](https://w3c.github.io/reporting/#network-leakage), any in-memory buffered reports currently queued for transmission in the network service are discarded immediately when a network interface change is detected. This prevents the new network from observing report delivery traffic for past sessions.
 - **Persisted Failure Reports Retained:** Reports stored persistently on disk (under the `capture-early-failures` directive) are not automatically deleted on network change. However, these reports are only retrieved and transmitted when the user successfully navigates to the same origin again on the new network.
   - Since a transmission is only triggered by an active, successful navigation to the target origin, the new network already observes the user's connection to that origin. Therefore, transmitting the historic failure report does not expose any new hostnames to the new network.
+
+### Correlating Reports with `timelineId`
+
+Each report body carries a `timelineId` so that the endpoint can group the reports that come from one document (see [Report Format](#report-format)).
+
+- **Random:** The browser generates the value as a random UUID. It is not derived from user, device, or browser state.
+- **Short-lived:** The browser keeps the value in memory and never writes it to disk. It never reuses a value across documents, origins, or sites.
+- **Not readable by script:** The value appears only in report bodies sent to the reporting endpoint that the document configured.
+- **Same reach as a page-generated identifier:** The endpoint learns that several reports came from one document. A page can already get the same result by generating a random identifier in JavaScript and attaching it to its own beacons.
+- **Network changes:** A document that stays open across a network change can send reports with the same `timelineId` on both networks. A page-generated identifier held in memory behaves the same way.
 
 ### Data Minimization and Opt-in
 
