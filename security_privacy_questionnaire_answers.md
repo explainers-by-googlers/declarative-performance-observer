@@ -8,7 +8,7 @@ It exposes performance metrics (navigation timings, visibility states) and appli
 
 ### 2.2 Do features in your specification expose the minimum amount of information necessary to implement the intended functionality?
 
-Yes. It only exposes entries explicitly requested in the entry-types and include-user-timing directives of the header. The session-end event only contains the time when the user closed the page (or the session ended).
+Yes. It only exposes entries explicitly requested in the entry-types and include-user-timing directives of the header. The optional `endTime` field on terminal reports only contains the coarsened time when the browser observed termination, failure, or abort, without revealing the closure cause.
 
 ### 2.3 Do the features in your specification expose personal information, personally-identifiable information (PII), or information derived from either?
 
